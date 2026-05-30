@@ -1,0 +1,22 @@
+/var/spool/torque/mom_priv/jobs/32501.master_ubss1.SC: line 7: cd: /home/s2413524/guess: No such file or directory
+=== Nodes ===
+master_ubss3
+master_ubss3
+master_ubss3
+master_ubss3
+master_ubss3
+master_ubss3
+master_ubss3
+master_ubss3
+master_ubss2
+master_ubss2
+master_ubss2
+master_ubss2
+master_ubss2
+master_ubss2
+master_ubss2
+master_ubss2
+[proxy:0:0@master_ubss3] HYDU_create_process (utils/launch/launch.c:74): execvp error on file /home/s2413524/guess/main (No such file or directory)
+[proxy:0:0@master_ubss3] HYDU_create_process (utils/launch/launch.c:74): execvp error on file /home/s2413524/guess/main (No such file or directory)
+[proxy:0:0@master_ubss3] HYDU_create_process (utils/launch/launch.c:74): execvp error on file /home/s2413524/guess/main (No such file or directory)
+[proxy:0:0@master_ubss3] HYDU_create_process (utils/launch/launch.c:74): execvp error on file /home/s2413524/guess/main (No such file or directory)

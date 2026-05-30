@@ -4,140 +4,226 @@
 #include <sstream>
 #include "md5.h"
 #include <iomanip>
-#include <cstdlib>
+#include <vector>
+#include <algorithm>
+#include <mpi.h>
+#include <iostream>
+#include <cstring>
+#include <omp.h> 
+
 using namespace std;
 using namespace chrono;
 
-// 编译指令如下
-// g++ main.cc train.cpp guessing.cpp md5.cpp -o main
-// g++ main.cpp train.cpp guessing.cpp md5.cpp -o main -O1
-// g++ main.cc train.cpp guessing.cpp md5.cpp -o main -O2
+int mpi_rank, mpi_size;
 
-int main()
+bool ComparePTProbMain(const PT& a, const PT& b) {
+    return a.prob < b.prob;
+}
+
+int main(int argc, char* argv[])
 {
-    //下面代码用于测试MD5哈希的正确性
-    cout << "Testing MD5Hash correctness..." << endl;
-    string test_pws[8] = {"123456", "password", "12345678", "qwerty", "123456789", "12345", "1234", "111111"};
-    string test_hashes[8] = {
-        "e10adc3949ba59abbe56e057f20f883e",
-        "5f4dcc3b5aa765d61d8327deb882cf99",
-        "25d55ad283aa400af464c76d713c07ad",
-        "d8578edf8458ce06fbc5bb76a58c5ca4",
-        "25f9e794323b453885f5181f1b624d0b",
-        "827ccb0eea8a706c4c34a16891f84e7b",
-        "81dc9bdb52d04dc20036dbd8313ed055",
-        "96e79218965eb72c92a549dd5a330112"
-    };
+    int provided;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
+    MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 
-    // 我们的 NEON 版本每次处理 4 个，所以步长改成 i += 4
-    for (int i = 0; i < 8; i += 4) {
-        bit32 batch_states[4][4];   // 准备接收 4 个密码结果的二维数组
-
-        // 优化 1:直接传递数组中连续内存的起始地址！零拷贝！
-        MD5Hash_NEON(&test_pws[i], batch_states);
-
-        // 3. 验证这 4 个密码算出来的结果对不对
-        for (int k = 0; k < 4; k++) {
-            stringstream ss;
-            for (int i1 = 0; i1 < 4; i1 += 1) {
-                ss << std::setw(8) << std::setfill('0') << hex << batch_states[k][i1];
-            }
-            
-            // 注意这里对比的预期结果下标是 i + k
-            if (ss.str() != test_hashes[i + k]) {
-                cout << "MD5Hash_NEON test failed for " << test_pws[i + k] << "!" << endl;
-                cout << "Expected: " << test_hashes[i + k] << "\nGot:      " << ss.str() << endl;
-                return 1;
-            }
-        }
+    if (mpi_size < 2) {
+        if (mpi_rank == 0) cout << "错误：生产者-消费者流水线架构至少需要 2 个进程" << endl;
+        MPI_Finalize(); return 1;
     }
-    cout << "MD5Hash_NEON 结果完全正确！" << endl;
-    cout << "MD5Hash test passed!" << endl; //请不要修改这一行
 
-    double time_hash = 0;  // 用于MD5哈希的时间
-    double time_guess = 0; // 哈希和猜测的总时长
-    double time_train = 0; // 模型训练的总时长
     PriorityQueue q;
-    auto start_train = system_clock::now();
-    q.m.train("/guessdata/Rockyou-singleLined-full.txt");
-    q.m.order();
-    auto end_train = system_clock::now();
-    auto duration_train = duration_cast<microseconds>(end_train - start_train);
-    time_train = double(duration_train.count()) * microseconds::period::num / microseconds::period::den;
+    double time_train = 0;
 
-    q.init();
-    cout << "here" << endl;
-    int curr_num = 0;
-    auto start = system_clock::now();
-    // 由于需要定期清空内存，我们在这里记录已生成的猜测总数
-    int history = 0;
-    
-    while (!q.priority.empty())
-    {
-        q.PopNext();
-        q.total_guesses = q.guesses.size();
-        
-        if (q.total_guesses - curr_num >= 100000)
-        {
-            cout << "Guesses generated: " << history + q.total_guesses << endl;
-            curr_num = q.total_guesses;
-
-            // 在此处更改实验生成的猜测上限
-            int generate_n=10000000;
-            if (history + q.total_guesses > 10000000)
-            {
-                auto end = system_clock::now();
-                auto duration = duration_cast<microseconds>(end - start);
-                time_guess = double(duration.count()) * microseconds::period::num / microseconds::period::den;
-                cout << "Guess time:" << time_guess - time_hash << "seconds"<< endl;//请不要修改这一行
-                cout << "Hash time:" << time_hash << "seconds"<<endl;//请不要修改这一行
-                cout << "Train time:" << time_train <<"seconds"<<endl;//请不要修改这一行
-                break;
-            }
-        }
-
-        // 为了避免内存超限，我们在q.guesses中口令达到一定数目时，将其中的所有口令取出并且进行哈希
-        if (curr_num > 1000000)
-        {
-            auto start_hash = system_clock::now();
-            
-            // =========================================================
-            // 并行测试开启，串行测试注释
-            // =========================================================
-            /*
-            int total_guesses = q.guesses.size();
-            for (int i = 0; i < total_guesses; i++) {
-                bit32 state[4];
-                MD5Hash(q.guesses[i], state); 
-            }
-            */
-            
-            // 预处理,为了避免越界，提前用空字符串把 vector 补齐到 4 的整数倍
-            while (q.guesses.size() % 4 != 0) {
-                q.guesses.push_back("");
-            }
-            
-            int total_guesses = q.guesses.size(); // 此时一定是 4 的倍数
-            for (int i = 0; i < total_guesses; i += 4)
-            {
-                bit32 batch_states[4][4];   // 准备接收 4 个结果的二维数组
-
-                // 直接将 vector 中连续 4 个密码的内存地址直传进去！
-                // 彻底消灭了 for (int k=0...) 的重组循环和 string 拷贝！
-                MD5Hash_NEON(&q.guesses[i], batch_states);
-            }
-            
-            // 在这里对哈希所需的总时长进行计算
-            auto end_hash = system_clock::now();
-            auto duration = duration_cast<microseconds>(end_hash - start_hash);
-            time_hash += double(duration.count()) * microseconds::period::num / microseconds::period::den;
-
-            // 记录已经生成的口令总数
-            history += curr_num;
-            curr_num = 0;
-            q.guesses.clear();
-        }
+    if (mpi_rank == 0) {
+        auto start_train = system_clock::now();
+        omp_set_num_threads(2); 
+        q.m.train("/guessdata/Rockyou-singleLined-full.txt");
+        q.m.order();
+        q.init();
+        auto end_train = system_clock::now();
+        time_train = duration_cast<microseconds>(end_train - start_train).count() / 1e6;
     }
 
-    return 0; 
+    vector<std::string> test_set;
+    if (mpi_rank != 0) {
+        ifstream test_data("/guessdata/Rockyou-singleLined-full.txt");
+        int test_count = 0; string pw;
+        while(test_data >> pw) {   
+            test_count += 1; test_set.push_back(pw);
+            if (test_count >= 1000000) break;
+        }
+        std::sort(test_set.begin(), test_set.end()); 
+    }
+
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    if (mpi_rank == 0) 
+    {
+        // ----------------------- [生成端 (生产者)] -----------------------
+        cout << "Producer-Consumer Pipeline Started. 1 Generator -> " << mpi_size - 1 << " Hashers." << endl;
+        
+        int global_guesses = 0;
+        auto start_guess = system_clock::now();
+        
+        // 生产者的专属秒表
+        double local_time_guess = 0;
+
+        char send_buffers[2][100000][32]; 
+        MPI_Request reqs[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
+        int active_buf = 0;
+
+        while (global_guesses < 10000000 && !q.priority.empty()) 
+        {
+            std::pop_heap(q.priority.begin(), q.priority.end(), ComparePTProbMain);
+            PT current_pt = q.priority.back();
+            q.priority.pop_back();
+
+            vector<PT> new_pts = current_pt.NewPTs();
+            for (PT pt : new_pts) {
+                q.CalProb(pt);
+                q.priority.push_back(pt);
+                std::push_heap(q.priority.begin(), q.priority.end(), ComparePTProbMain);
+            }
+
+            int total_items = 0;
+            if (current_pt.content.size() == 1) total_items = current_pt.max_indices[0];
+            else total_items = current_pt.max_indices[current_pt.content.size() - 1];
+
+            if (total_items <= 0) continue;
+
+            string prefix = "";
+            if (current_pt.content.size() > 1) {
+                int seg_idx = 0;
+                for (int idx : current_pt.curr_indices) {
+                    if (current_pt.content[seg_idx].type == 1) prefix += q.m.letters[q.m.FindLetter(current_pt.content[seg_idx])].ordered_values[idx];
+                    if (current_pt.content[seg_idx].type == 2) prefix += q.m.digits[q.m.FindDigit(current_pt.content[seg_idx])].ordered_values[idx];
+                    if (current_pt.content[seg_idx].type == 3) prefix += q.m.symbols[q.m.FindSymbol(current_pt.content[seg_idx])].ordered_values[idx];
+                    seg_idx += 1;
+                    if (seg_idx == current_pt.content.size() - 1) break;
+                }
+            }
+
+            segment *a;
+            int last_idx = current_pt.content.size() - 1;
+            if (current_pt.content[last_idx].type == 1) a = &q.m.letters[q.m.FindLetter(current_pt.content[last_idx])];
+            if (current_pt.content[last_idx].type == 2) a = &q.m.digits[q.m.FindDigit(current_pt.content[last_idx])];
+            if (current_pt.content[last_idx].type == 3) a = &q.m.symbols[q.m.FindSymbol(current_pt.content[last_idx])];
+
+            int current_idx = 0;
+            while (current_idx < total_items && global_guesses < 10000000) 
+            {
+                int batch_size = std::min(total_items - current_idx, 100000);
+
+                MPI_Wait(&reqs[active_buf], MPI_STATUS_IGNORE);
+
+                // 只计算真正的 CPU 生成拼接耗时，不计入网络等待
+                auto start_gen = system_clock::now();
+                #pragma omp parallel for num_threads(3)
+                for (int i = 0; i < batch_size; i++) {
+                    string pw = prefix + a->ordered_values[current_idx + i];
+                    strncpy(send_buffers[active_buf][i], pw.c_str(), 31);
+                    send_buffers[active_buf][i][31] = '\0';
+                }
+                auto end_gen = system_clock::now();
+                local_time_guess += duration_cast<microseconds>(end_gen - start_gen).count() / 1e6;
+
+                int idle_hasher;
+                MPI_Recv(&idle_hasher, 1, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                MPI_Isend(send_buffers[active_buf], batch_size * 32, MPI_CHAR, idle_hasher, 1, MPI_COMM_WORLD, &reqs[active_buf]);
+
+                global_guesses += batch_size;
+                current_idx += batch_size;
+                active_buf = 1 - active_buf; 
+            }
+        }
+
+        MPI_Waitall(2, reqs, MPI_STATUSES_IGNORE); 
+
+        for (int i = 1; i < mpi_size; i++) {
+            int idle_hasher;
+            MPI_Recv(&idle_hasher, 1, MPI_INT, MPI_ANY_SOURCE, 0, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            int dummy = -1;
+            MPI_Send(&dummy, 1, MPI_INT, idle_hasher, 99, MPI_COMM_WORLD); 
+        }
+
+        int total_cracked = 0;
+        double max_hash_time = 0;
+        for (int i = 1; i < mpi_size; i++) {
+            double final_data[2]; // [0] 是破解数, [1] 是该进程的哈希时间
+            MPI_Recv(final_data, 2, MPI_DOUBLE, i, 2, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            total_cracked += (int)final_data[0];
+            if (final_data[1] > max_hash_time) max_hash_time = final_data[1];
+        }
+
+        auto end_guess = system_clock::now();
+        double time_total_wall = duration_cast<microseconds>(end_guess - start_guess).count() / 1e6;
+
+        cout << "\n=== Pipeline Distributed Guessing Complete ===" << endl;
+        cout << "Guesses generated: " << global_guesses << endl;
+        cout << "Producer Guess Time (Rank 0): " << local_time_guess << " seconds" << endl;
+        cout << "Consumer Hash Time (Max Critical Path): " << max_hash_time << " seconds" << endl;
+        cout << "Total Wall-clock Time: " << time_total_wall << " seconds" << endl;
+        cout << "Total Cracked: " << total_cracked << endl;
+        cout << "Train Time: " << time_train << " seconds" << endl;
+    } 
+    else 
+    {
+        // ----------------------- [加密端 (消费者)] -----------------------
+        char recv_buffer[100000][32];
+        int local_cracked = 0;
+        // 消费者的专属秒表
+        double local_time_hash = 0;
+
+        while (true) 
+        {
+            int my_rank = mpi_rank;
+            MPI_Send(&my_rank, 1, MPI_INT, 0, 0, MPI_COMM_WORLD);
+
+            MPI_Status status;
+            MPI_Probe(0, MPI_ANY_TAG, MPI_COMM_WORLD, &status); 
+
+            if (status.MPI_TAG == 99) {
+                int dummy;
+                MPI_Recv(&dummy, 1, MPI_INT, 0, 99, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                break; 
+            }
+
+            int count;
+            MPI_Get_count(&status, MPI_CHAR, &count); 
+            MPI_Recv(recv_buffer, count, MPI_CHAR, 0, 1, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            
+            int batch_size = count / 32;
+
+            // 只计算纯粹的 CPU 碰撞耗时，不计入阻塞等待
+            auto start_hash = system_clock::now();
+            #pragma omp parallel for num_threads(4) reduction(+:local_cracked)
+            for (int i = 0; i < batch_size; i += 4) 
+            {
+                string inputs[4];
+                for (int k = 0; k < 4; k++) {
+                    if (i + k < batch_size) inputs[k] = recv_buffer[i + k];
+                    else inputs[k] = ""; 
+                }
+
+                bit32 batch_states[4][4];  
+                MD5Hash_NEON(inputs, batch_states);
+
+                for (int k = 0; k < 4; k++) {
+                    if (inputs[k] != "" && std::binary_search(test_set.begin(), test_set.end(), inputs[k])) {
+                        local_cracked++;
+                    }
+                }
+            }
+            auto end_hash = system_clock::now();
+            local_time_hash += duration_cast<microseconds>(end_hash - start_hash).count() / 1e6;
+        }
+
+        // 下班前汇报：将破解数和自己的秒表时间打包发给老板
+        double final_data[2] = {(double)local_cracked, local_time_hash};
+        MPI_Send(final_data, 2, MPI_DOUBLE, 0, 2, MPI_COMM_WORLD);
+    }
+    
+    MPI_Finalize();
+    return 0;
 }

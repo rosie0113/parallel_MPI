@@ -3,3 +3,11 @@
 *.e
 main
 main_pthread
+*.o
+*.exe
+*.dat
+*.txt
+*.aux
+*.log
+*.toc
+*.out

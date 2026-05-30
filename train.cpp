@@ -5,18 +5,20 @@
 #include <omp.h>           // 引入 OpenMP
 #include <unordered_map>   // 引入 O(1) 的哈希表
 #include <vector>
-
+#include <iostream>
 // ====================================================================================
-// 终极优化版 PCFG 并行训练引擎 (Map-Reduce 架构)
+// 优化版 PCFG 并行训练引擎 Map-Reduce 架构
 // ====================================================================================
+extern int mpi_rank;
 
 void model::train(string path)
 {
+    
     // ---------------------------------------------------------
     // 阶段一：I/O 剥离，一次性全量加载数据到内存
     // ---------------------------------------------------------
-    cout << "Training..." << endl;
-    cout << "Training phase 1: Reading passwords into memory..." << endl;
+    if (mpi_rank == 0) cout << "Training..." << endl;
+    if (mpi_rank == 0) cout << "Training phase 1: Reading passwords into memory..." << endl;
     
     vector<string> passwords;
     string pw;
@@ -27,18 +29,18 @@ void model::train(string path)
         passwords.push_back(pw);
         lines += 1;
         if (lines % 1000000 == 0) {
-            cout << "Lines read: " << lines << endl;
+            if (mpi_rank == 0) cout << "Lines read: " << lines << endl;
         }
         if (lines > 3000000) break; // 保持原有的 300 万读取上限
     }
-    cout << "Total passwords loaded: " << passwords.size() << endl;
+    if (mpi_rank == 0) cout << "Total passwords loaded: " << passwords.size() << endl;
 
     // ---------------------------------------------------------
     // 阶段二：Map - 线程局部无锁解析与统计 (O(1) 哈希表)
     // ---------------------------------------------------------
-    cout << "Training phase 2: Map-Reduce parallel parsing..." << endl;
+    if (mpi_rank == 0) cout << "Training phase 2: Map-Reduce parallel parsing..." << endl;
 
-    int num_threads = omp_get_max_threads();
+    int num_threads = 4;
     
     // 为每个线程分配私有账本（避免一切锁竞争）
     // 结构: vector 的索引对应线程 ID
@@ -104,7 +106,7 @@ void model::train(string path)
     // ---------------------------------------------------------
     // 阶段三：Reduce - 汇总私有账本至全局模型
     // ---------------------------------------------------------
-    cout << "Training phase 3: Merging parallel results into global model..." << endl;
+    if (mpi_rank == 0) cout << "Training phase 3: Merging parallel results into global model..." << endl;
     
     // 主控汇总表
     unordered_map<int, unordered_map<string, int>> master_L, master_D, master_S;
@@ -307,25 +309,185 @@ void model::print() {
     }
 }
 
+// ====================================================================================
+// model::store / model::load — 二进制序列化，避免多进程重复训练
+// ====================================================================================
+
+static void write_int(ofstream& out, int v) { out.write((char*)&v, sizeof(int)); }
+static void write_float(ofstream& out, float v) { out.write((char*)&v, sizeof(float)); }
+static void write_str(ofstream& out, const string& s) {
+    int len = s.size();
+    out.write((char*)&len, sizeof(int));
+    out.write(s.data(), len);
+}
+static int read_int(ifstream& in) { int v; in.read((char*)&v, sizeof(int)); return v; }
+static float read_float(ifstream& in) { float v; in.read((char*)&v, sizeof(float)); return v; }
+static string read_str(ifstream& in) {
+    int len = read_int(in);
+    string s(len, '\0');
+    in.read(&s[0], len);
+    return s;
+}
+
+static void write_map_int_int(ofstream& out, const unordered_map<int,int>& m) {
+    write_int(out, m.size());
+    for (auto& [k, v] : m) { write_int(out, k); write_int(out, v); }
+}
+static void read_map_int_int(ifstream& in, unordered_map<int,int>& m) {
+    int sz = read_int(in);
+    for (int i = 0; i < sz; i++) {
+        int k = read_int(in), v = read_int(in);
+        m[k] = v;
+    }
+}
+
+static void write_segment(ofstream& out, const segment& seg) {
+    write_int(out, seg.type);
+    write_int(out, seg.length);
+    write_int(out, seg.total_freq);
+
+    write_int(out, seg.ordered_values.size());
+    for (auto& s : seg.ordered_values) write_str(out, s);
+
+    write_int(out, seg.ordered_freqs.size());
+    for (int f : seg.ordered_freqs) write_int(out, f);
+
+    write_int(out, seg.values.size());
+    for (auto& [s, id] : seg.values) { write_str(out, s); write_int(out, id); }
+
+    write_int(out, seg.freqs.size());
+    for (auto& [id, f] : seg.freqs) { write_int(out, id); write_int(out, f); }
+}
+
+static segment read_segment(ifstream& in) {
+    int type = read_int(in), length = read_int(in), total_freq = read_int(in);
+    segment seg(type, length);
+    seg.total_freq = total_freq;
+
+    int sz = read_int(in);
+    for (int i = 0; i < sz; i++) seg.ordered_values.push_back(read_str(in));
+
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) seg.ordered_freqs.push_back(read_int(in));
+
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) {
+        string s = read_str(in); int id = read_int(in);
+        seg.values[s] = id;
+    }
+
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) {
+        int id = read_int(in), f = read_int(in);
+        seg.freqs[id] = f;
+    }
+    return seg;
+}
+
+static void write_pt(ofstream& out, const PT& pt) {
+    write_int(out, pt.content.size());
+    for (auto& seg : pt.content) { write_int(out, seg.type); write_int(out, seg.length); }
+    write_int(out, pt.pivot);
+    write_int(out, pt.curr_indices.size());
+    for (int idx : pt.curr_indices) write_int(out, idx);
+    write_int(out, pt.max_indices.size());
+    for (int idx : pt.max_indices) write_int(out, idx);
+    write_float(out, pt.preterm_prob);
+    write_float(out, pt.prob);
+}
+
+static PT read_pt(ifstream& in) {
+    PT pt;
+    int sz = read_int(in);
+    for (int i = 0; i < sz; i++) {
+        int type = read_int(in), length = read_int(in);
+        pt.insert(segment(type, length));
+    }
+    pt.pivot = read_int(in);
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) pt.curr_indices.push_back(read_int(in));
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) pt.max_indices.push_back(read_int(in));
+    pt.preterm_prob = read_float(in);
+    pt.prob = read_float(in);
+    return pt;
+}
+
+void model::store(string store_path) {
+    ofstream out(store_path, ios::binary);
+
+    write_int(out, preterm_id);
+    write_int(out, letters_id);
+    write_int(out, digits_id);
+    write_int(out, symbols_id);
+    write_int(out, total_preterm);
+
+    write_map_int_int(out, preterm_freq);
+    write_map_int_int(out, letters_freq);
+    write_map_int_int(out, digits_freq);
+    write_map_int_int(out, symbols_freq);
+
+    write_int(out, letters.size());
+    for (auto& seg : letters) write_segment(out, seg);
+    write_int(out, digits.size());
+    for (auto& seg : digits) write_segment(out, seg);
+    write_int(out, symbols.size());
+    for (auto& seg : symbols) write_segment(out, seg);
+
+    write_int(out, preterminals.size());
+    for (auto& pt : preterminals) write_pt(out, pt);
+    write_int(out, ordered_pts.size());
+    for (auto& pt : ordered_pts) write_pt(out, pt);
+}
+
+void model::load(string load_path) {
+    ifstream in(load_path, ios::binary);
+
+    preterm_id  = read_int(in);
+    letters_id  = read_int(in);
+    digits_id   = read_int(in);
+    symbols_id  = read_int(in);
+    total_preterm = read_int(in);
+
+    read_map_int_int(in, preterm_freq);
+    read_map_int_int(in, letters_freq);
+    read_map_int_int(in, digits_freq);
+    read_map_int_int(in, symbols_freq);
+
+    int sz = read_int(in);
+    for (int i = 0; i < sz; i++) letters.push_back(read_segment(in));
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) digits.push_back(read_segment(in));
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) symbols.push_back(read_segment(in));
+
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) preterminals.push_back(read_pt(in));
+    sz = read_int(in);
+    for (int i = 0; i < sz; i++) ordered_pts.push_back(read_pt(in));
+}
+
+// ====================================================================================
+
 bool compareByPretermProb(const PT& a, const PT& b) {
     return a.preterm_prob > b.preterm_prob; 
 }
 
 void model::order() {
-    cout << "Training phase 4: Ordering segment values and PTs..." << endl;
+    if (mpi_rank == 0) cout << "Training phase 4: Ordering segment values and PTs..." << endl;
     for (PT pt : preterminals) {
         pt.preterm_prob = float(preterm_freq[FindPT(pt)]) / total_preterm;
         ordered_pts.emplace_back(pt);
     }
-    cout << "Total PTs: " << ordered_pts.size() << endl;
+    if (mpi_rank == 0) cout << "Total PTs: " << ordered_pts.size() << endl;
     std::sort(ordered_pts.begin(), ordered_pts.end(), compareByPretermProb);
     
-    cout << "Ordering letters..." << endl;
+    if (mpi_rank == 0) cout << "Ordering letters..." << endl;
     for (int i = 0; i < letters.size(); i += 1) letters[i].order();
     
-    cout << "Ordering digits..." << endl;
+    if (mpi_rank == 0) cout << "Ordering digits..." << endl;
     for (int i = 0; i < digits.size(); i += 1) digits[i].order();
     
-    cout << "Ordering symbols..." << endl;
+    if (mpi_rank == 0) cout << "Ordering symbols..." << endl;
     for (int i = 0; i < symbols.size(); i += 1) symbols[i].order();
 }  
